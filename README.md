@@ -68,7 +68,8 @@ docker run -d --name kia-exporter \
 ```
 
 The loop never exits over authentication. If Kia stops accepting the saved
-login it sends an ntfy push (if configured), keeps polling for a token, and
+login it sends one alert to ntfy and/or Discord (if configured; once per
+outage, plus a "back online" message when it recovers), keeps polling for a token, and
 reloads the token file the moment it changes, so you can re-run the `--auth`
 step from another shell (`docker exec -it kia-exporter python kia_influx.py
 --auth`) without restarting anything.
@@ -133,6 +134,7 @@ mailbox can't hammer Kia's login, which rate-limits hard.
 | `TOKEN_FILE` | `/data/kia_token.pkl` | |
 | `NTFY_URL` / `NTFY_TOPIC` | `` | re-auth alerts; both must be set to enable |
 | `NTFY_ON_START` | `false` | `true` sends a ping when polling starts |
+| `DISCORD_WEBHOOK_URL` | `` | Discord channel webhook; gets the same alerts as ntfy |
 | `OTP_IMAP_HOST` / `OTP_IMAP_USER` / `OTP_IMAP_PASS` | `` | all three set = read Kia's e-mailed code automatically |
 | `OTP_IMAP_PORT` / `OTP_IMAP_FOLDER` | `993` / `INBOX` | IMAP over TLS |
 | `OTP_EMAIL_FROM` | `kia` | the code mail's From: must contain this (case-insensitive IMAP search) |
