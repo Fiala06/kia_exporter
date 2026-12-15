@@ -239,6 +239,7 @@ class LoginTests(unittest.TestCase):
         self.assertIn("re-authenticated", notify.call_args.args[0])
 
     def test_recover_session_manual_waits_for_the_token_file(self):
+        ki._outage_alerted = False
         with mock.patch.object(ki, "AUTO_OTP", False), \
                 mock.patch.object(ki, "REAUTH_COOLDOWN", 0), \
                 mock.patch.object(ki, "notify") as notify:
@@ -274,6 +275,72 @@ class LoginTests(unittest.TestCase):
         ki.save_token_if_changed(fake)
         with open(ki.TOKEN_FILE, "rb") as f:
             self.assertEqual(pickle.load(f).access_token, "sid-2")
+
+
+
+class OutageAlertTests(unittest.TestCase):
+    def setUp(self):
+        ki._outage_alerted = False
+
+    def test_manual_outage_alerts_once_then_all_clear(self):
+        with mock.patch.object(ki, "AUTO_OTP", False), \
+                mock.patch.object(ki, "REAUTH_COOLDOWN", 0), \
+                mock.patch.object(ki, "notify") as notify:
+            ki.recover_session("dead")
+            ki.recover_session("still dead")
+            ki.recover_session("still dead")
+            self.assertEqual(notify.call_count, 1)
+            self.assertIn("re-auth needed", notify.call_args.args[0])
+            ki.clear_outage()
+            ki.clear_outage()
+        self.assertEqual(notify.call_count, 2)
+        self.assertIn("back online", notify.call_args.args[0])
+
+    def test_clear_outage_is_silent_when_nothing_was_alerted(self):
+        with mock.patch.object(ki, "notify") as notify:
+            ki.clear_outage()
+        notify.assert_not_called()
+
+    def test_automatic_success_does_not_also_send_back_online(self):
+        ki._outage_alerted = True
+        with mock.patch.object(ki, "auto_otp_login", return_value=object()), \
+                mock.patch.object(ki, "_last_reauth", None), \
+                mock.patch.object(ki, "notify") as notify:
+            ki.recover_session("dead")
+            ki.clear_outage()
+        self.assertEqual(notify.call_count, 1)
+        self.assertIn("re-authenticated", notify.call_args.args[0])
+
+
+class DiscordTests(unittest.TestCase):
+    def test_posts_embed_with_user_agent(self):
+        with mock.patch.object(ki, "DISCORD_WEBHOOK_URL", "https://discord.example/hook"), \
+                mock.patch("urllib.request.urlopen") as urlopen:
+            ki.notify_discord("Kia exporter: re-auth needed", "body", priority="high")
+        req = urlopen.call_args.args[0]
+        self.assertEqual(req.full_url, "https://discord.example/hook")
+        self.assertTrue(req.get_header("User-agent").startswith("kia-exporter"))
+        embed = ki.json.loads(req.data)["embeds"][0]
+        self.assertEqual(embed["title"], "Kia exporter: re-auth needed")
+        self.assertEqual(embed["color"], ki.DISCORD_COLORS["high"])
+
+    def test_noop_without_webhook(self):
+        with mock.patch.object(ki, "DISCORD_WEBHOOK_URL", ""), \
+                mock.patch("urllib.request.urlopen") as urlopen:
+            ki.notify_discord("t", "m")
+        urlopen.assert_not_called()
+
+    def test_failure_is_swallowed(self):
+        with mock.patch.object(ki, "DISCORD_WEBHOOK_URL", "https://discord.example/hook"), \
+                mock.patch("urllib.request.urlopen", side_effect=OSError("down")):
+            ki.notify_discord("t", "m")  # must not raise
+
+    def test_notify_fans_out_to_both(self):
+        with mock.patch.object(ki, "notify_ntfy") as n, \
+                mock.patch.object(ki, "notify_discord") as d:
+            ki.notify("t", "m", priority="high", tags="car")
+        n.assert_called_once_with("t", "m", "high", "car")
+        d.assert_called_once_with("t", "m", "high")
 
 
 if __name__ == "__main__":

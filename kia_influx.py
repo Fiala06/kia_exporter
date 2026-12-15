@@ -75,6 +75,7 @@ TOKEN_FILE = env("TOKEN_FILE", "/data/kia_token.pkl")
 NTFY_URL = env("NTFY_URL", "")          # e.g. https://ntfy.sh
 NTFY_TOPIC = env("NTFY_TOPIC", "")      # e.g. kia-reauth-cory-7h3k9
 NTFY_ON_START = env("NTFY_ON_START", "false").lower() == "true"
+DISCORD_WEBHOOK_URL = env("DISCORD_WEBHOOK_URL", "")  # Discord channel webhook
 
 # --- Automatic OTP by e-mail ---------------------------------------------
 # When Kia wants a new one-time code, ask for it by e-mail and read it out
@@ -182,7 +183,40 @@ AUTH_HELP = (
 )
 
 
+DISCORD_COLORS = {"high": 0xE74C3C, "urgent": 0xE74C3C, "default": 0x2ECC71}
+
+
 def notify(title, message, priority="default", tags=""):
+    """Best-effort push to every configured channel (ntfy, Discord)."""
+    notify_ntfy(title, message, priority, tags)
+    notify_discord(title, message, priority)
+
+
+def notify_discord(title, message, priority="default"):
+    """Best-effort Discord webhook post. Silent no-op if not configured."""
+    if not DISCORD_WEBHOOK_URL:
+        return
+    try:
+        import urllib.request
+        body = {"embeds": [{
+            "title": title,
+            "description": message,
+            "color": DISCORD_COLORS.get(priority, DISCORD_COLORS["default"]),
+            "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(),
+        }]}
+        req = urllib.request.Request(
+            DISCORD_WEBHOOK_URL, data=json.dumps(body).encode("utf-8"),
+            method="POST")
+        req.add_header("Content-Type", "application/json")
+        # Discord's edge rejects Python's default User-Agent with a 403.
+        req.add_header("User-Agent", "kia-exporter (+https://github.com/Fiala06/kia_exporter)")
+        urllib.request.urlopen(req, timeout=10)
+        log.info("Discord sent: %s", title)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Discord failed: %s", e)
+
+
+def notify_ntfy(title, message, priority="default", tags=""):
     """Best-effort ntfy push. Silent no-op if NTFY not configured."""
     if not (NTFY_URL and NTFY_TOPIC):
         return
@@ -511,12 +545,35 @@ def is_otp_required(exc):
 
 
 _last_reauth = None
+# True while an outage alert is out, so the hourly retries don't repeat it.
+_outage_alerted = False
+
+
+def alert_outage(title, message):
+    """Send the 're-auth needed' alert once per outage."""
+    global _outage_alerted
+    if _outage_alerted:
+        log.info("Outage alert already sent; not repeating it")
+        return
+    notify(title, message, priority="high", tags="warning,car")
+    _outage_alerted = True
+
+
+def clear_outage():
+    """Called after a good poll: say so if we had alerted about an outage."""
+    global _outage_alerted
+    if not _outage_alerted:
+        return
+    _outage_alerted = False
+    notify("Kia exporter: back online",
+           "Logged in again and writing data. Polling continues.",
+           tags="white_check_mark,car")
 
 
 def recover_session(reason):
     """The saved login is dead. Get a new one automatically (IMAP), or wait
     for someone to run --auth. Returns a ready manager, or None to retry."""
-    global _last_reauth
+    global _last_reauth, _outage_alerted
     log.error("Kia needs a new one-time code: %s", reason)
     if AUTO_OTP:
         if _last_reauth is not None:
@@ -529,6 +586,7 @@ def recover_session(reason):
         _last_reauth = time.monotonic()
         try:
             mgr = auto_otp_login()
+            _outage_alerted = False
             notify("Kia exporter: re-authenticated",
                    "Kia asked for a new one-time code. Read it from the mailbox "
                    "and logged back in. Polling continues.",
@@ -536,15 +594,15 @@ def recover_session(reason):
             return mgr
         except Exception as e:  # noqa: BLE001
             log.exception("Automatic re-auth failed: %s", e)
-            notify("Kia exporter: automatic re-auth failed",
-                   f"{e}. Dashboard is stale. Check OTP_IMAP_* or run --auth.",
-                   priority="high", tags="warning,car")
+            alert_outage("Kia exporter: automatic re-auth failed",
+                         f"{e}. Dashboard is stale. Check OTP_IMAP_* or run:\n"
+                         "`docker exec -it kia-exporter python kia_influx.py --auth`")
     else:
         log.error("%s", AUTH_HELP)
-        notify("Kia exporter: re-auth needed",
-               "Kia dropped the saved login. Dashboard is stale until you run "
-               "the --auth step to enter a new OTP (no restart needed).",
-               priority="high", tags="warning,car")
+        alert_outage("Kia exporter: re-auth needed",
+                     "Kia dropped the saved login. Dashboard is stale until you "
+                     "enter a new one-time code (no restart needed):\n"
+                     "`docker exec -it kia-exporter python kia_influx.py --auth`")
     if wait_for_token_file(REAUTH_COOLDOWN):
         log.info("Token file changed on disk; reloading it")
     return None
@@ -832,6 +890,7 @@ def run_loop():
 
         try:
             poll_once(mgr, influx, mpg_state)
+            clear_outage()
         except Exception as e:  # noqa: BLE001
             if is_otp_required(e):
                 mgr = recover_session(str(e))
